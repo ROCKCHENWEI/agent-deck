@@ -1,0 +1,52 @@
+[
+  {
+    "client": "claude",
+    "provider": "Zhipu GLM",
+    "model": "glm-5.4",
+    "cwd": "~/AgentDeck-demo/window-01",
+    "layout": "window",
+    "label": "01 Zhipu GLM"
+  },
+  {
+    "client": "hermes",
+    "provider": "Zhipu GLM",
+    "model": "glm-5.1",
+    "glmAnthropic": true,
+    "cwd": "~/AgentDeck-demo/window-02",
+    "layout": "window",
+    "label": "02 Zhipu GLM"
+  },
+  {
+    "client": "claude",
+    "provider": "Kimi",
+    "model": "k3.2-flash[1m]",
+    "kimiTokenAsKey": true,
+    "cwd": "~/AgentDeck-demo/window-03",
+    "layout": "window",
+    "label": "03 Kimi"
+  },
+  {
+    "client": "hermes",
+    "provider": "Kimi",
+    "model": "k3.2-flash",
+    "cwd": "~/AgentDeck-demo/window-04",
+    "layout": "window",
+    "label": "04 Kimi"
+  },
+  {
+    "client": "claude",
+    "provider": "MiniMax",
+    "model": "MiniMax-M4",
+    "cwd": "~/AgentDeck-demo/window-05",
+    "layout": "window",
+    "label": "05 MiniMax"
+  },
+  {
+    "client": "hermes",
+    "provider": "MiniMax",
+    "model": "MiniMax-M3",
+    "cwd": "~/AgentDeck-demo/window-06",
+    "layout": "window",
+    "label": "06 MiniMax"
+  }
+]

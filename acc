@@ -1,0 +1,912 @@
+#!/usr/bin/python3 -I
+"""Agent Deck -- local command interface, cmux bridge and per-window runner."""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+import uuid
+
+FILE = Path(__file__).resolve()
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(FILE.parent))
+from routes import inventory, client_args, Problem, FAMILIES, CLIENTS, valid_model, check_binding
+from interactive_relay import poll as poll_interactive
+
+ROOT = Path.home() / "Library/Application Support/AgentDeck"
+LIVE = ("queued","opening","starting","running","stopping")
+LABELS = {"claude":"Claude Code","hermes":"Hermes"}
+BIN_DIRS = [Path("/usr/local/bin"),Path("/opt/homebrew/bin"),Path.home()/".local/bin",
+            Path("/Applications/cmux.app/Contents/Resources/bin")]
+
+
+def binary(name):
+    return next((str(d/name) for d in BIN_DIRS if (d/name).is_file() and os.access(d/name,os.X_OK)),None)
+
+
+def cli(*parts):
+    return shlex.join(["/usr/bin/python3","-I",str(FILE),*parts])
+
+
+def now():
+    return int(time.time())
+
+
+def connect():
+    ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+    db = sqlite3.connect(ROOT/"deck.sqlite3", timeout=6)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        create table if not exists bridge(id integer primary key, beat integer);
+        create table if not exists layouts(name text primary key, specs text, updated integer);
+        create table if not exists jobs(
+            id text primary key, batch text, spec text, state text, created integer,
+            beat integer, note text default '', workspace text default '', surface text default '',
+            win text default '', focus integer default 0, stop integer default 0);
+        create table if not exists recovery_watch(
+            root text primary key, current_id text not null, session text not null,
+            enabled integer not null default 1, attempts integer not null default 0,
+            window_start integer not null default 0, last_attempt integer not null default 0,
+            note text not null default '');
+        create table if not exists watchdog(id integer primary key, beat integer not null);
+    """)
+    columns={r[1] for r in db.execute("pragma table_info(recovery_watch)")}
+    for name,sql in (("client_pid","integer not null default 0"),("client_start","text not null default ''"),("client_comm","text not null default ''")):
+        if name not in columns:
+            try: db.execute(f"alter table recovery_watch add column {name} {sql}")
+            except sqlite3.OperationalError:
+                if name not in {r[1] for r in db.execute("pragma table_info(recovery_watch)")}: raise
+    return db
+
+
+def online(db):
+    row = db.execute("select beat from bridge where id=1").fetchone()
+    return bool(row and 0 <= now()-row[0] <= 12)
+
+
+def snapshot(db):
+    jobs = []
+    for r in db.execute("""select * from jobs where state in ('queued','opening','starting','running','stopping')
+                        or id in (select id from jobs order by rowid desc limit 150) order by rowid desc"""):
+        spec = json.loads(r["spec"])
+        spec.pop("task",None)
+        state = r["state"]
+        if state in LIVE and now()-r["beat"] > (120 if state in ("opening","queued") else 25):
+            state = "stale"
+        jobs.append(dict(spec,id=r["id"],batch=r["batch"],state=state,note=r["note"],
+                         created=r["created"],beat=r["beat"],canFocus=bool(r["workspace"])))
+    heartbeat=db.execute("select beat from watchdog where id=1").fetchone()
+    return dict(online=online(db),jobs=jobs,watchdogOnline=bool(heartbeat and 0<=now()-heartbeat[0]<=20),
+                watches=[dict(r) for r in db.execute("select * from recovery_watch order by rowid")],
+                layouts=[r[0] for r in db.execute("select name from layouts order by updated desc, name")])
+
+
+def preset_routes():
+    try:
+        plan=json.loads(FILE.with_name("six-windows.json").read_text())
+        # The UI applies only protocol choices for an exact, current six-row match.
+        preset=[{k:r.get(k) for k in ("key","revision","model","glmAnthropic","kimiTokenAsKey")} for r in plan]
+    except (OSError,ValueError,TypeError,AttributeError):
+        preset=[]
+    return preset
+
+
+def catalog():
+    preset=preset_routes()
+    return dict(cards=inventory(),preset=preset,families=FAMILIES,binaries={n:bool(binary(n)) for n in (*CLIENTS,"cmux")},
+                bridge=cli("bridge"), base=str(Path.home()/"Developer"))
+
+
+def text_field(s,limit=80):
+    if not isinstance(s,str) or len(s)>limit or any(ord(x)<32 or ord(x)==127 for x in s):
+        raise Problem("名称或路径无效，请去掉换行并检查长度")
+    return s.strip()
+
+
+def matrix(cwd,layout,client=None,family=None,all_models=False):
+    """Construct a plan without submitting it. Explicit targets must all exist."""
+    found=set()
+    rows=[]
+    preset=preset_routes()
+    for c in inventory():
+        if c["reason"] or (client and c["client"] not in client) or (family and c["family"] not in family):
+            continue
+        pair=(c["family"] if c["family"]!="其他" else c["key"],c["client"])
+        if not all_models and pair in found:
+            continue
+        found.add(pair)
+        for model in (c["models"] if all_models else c["models"][:1]):
+            rows.append({"client":c["client"],"key":c["key"],"revision":c["revision"],
+                         "model":model,"cwd":cwd,"layout":layout})
+            if c.get("canUseKimiToken") and any(p["key"]==c["key"] and p["revision"]==c["revision"]
+                                              and p["kimiTokenAsKey"] is True for p in preset):
+                rows[-1]["kimiTokenAsKey"]=True
+    if family:
+        missing = [f"{f}/{a}" for f in family for a in (client or CLIENTS) if (f,a) not in found]
+        if missing:
+            raise Problem("指定组合缺少直连卡片："+"、".join(missing))
+    return normalize(rows)
+
+
+def normalize(specs):
+    if not isinstance(specs,list) or not 1<=len(specs)<=100:
+        raise Problem("每批请选择 1–100 个窗口")
+    cards = inventory()
+    result = []
+    for i,s in enumerate(specs,1):
+        if not isinstance(s,dict) or s.get("client") not in CLIENTS:
+            raise Problem(f"第 {i} 行请选择 claude 或 hermes")
+        client = s["client"]
+        choices = [c for c in cards if c["client"]==client and not c["reason"]]
+        if s.get("key"):
+            choices = [c for c in choices if c["key"]==s["key"]]
+        else:
+            choices = [c for c in choices if c["name"]==s.get("provider")]
+        if len(choices)!=1:
+            raise Problem(f"第 {i} 行供应商缺失、不可用或重名，请通过 catalog 的 key 指定卡片")
+        c = choices[0]
+        if s.get("revision") and s["revision"]!=c["revision"]:
+            raise Problem(f"第 {i} 行供应商卡片有变化，请重新选择")
+        model = s.get("model") or c["models"][0]
+        if not valid_model(model):
+            raise Problem(f"第 {i} 行的模型 ID 无效")
+        if model not in c["models"] and s.get("custom") is not True:
+            raise Problem(f"第 {i} 行的模型不在该卡片中，请核实后指定 custom=true")
+        cwd = text_field(s.get("cwd",""),4096)
+        if not cwd or not Path(cwd).expanduser().is_absolute() or not Path(cwd).expanduser().is_dir():
+            raise Problem(f"第 {i} 行请选择现有的项目目录（绝对路径）")
+        layout=s.get("layout","window")
+        if layout not in ("window","workspace"):
+            raise Problem("窗口类型必须为 window 或 workspace")
+        task = s.get("task","")
+        if not isinstance(task,str) or "\0" in task or len(task)>8000:
+            raise Problem("初始任务请限制在 8000 字以内")
+        result.append(dict(client=client, key=c["key"], provider=c["name"], family=c["family"],
+                           revision=c["revision"], host=c["host"], model=model, custom=model not in c["models"],
+                           cwd=str(Path(cwd).expanduser().resolve()), layout=layout,
+                           label=text_field(s.get("label",""),45),task=task.strip()))
+        for option in ("glmAnthropic","kimiTokenAsKey"):
+            if s.get(option) is True:
+                result[-1][option]=True
+                check_binding(result[-1])
+        if s.get("interactiveControl") is True:
+            result[-1]["interactiveControl"] = True
+    return result
+
+
+def queue(db, rows):
+    for s in rows:
+        if not binary(s["client"]):
+            raise Problem("未找到 "+LABELS[s["client"]]+" 命令")
+    batch = uuid.uuid4().hex[:12]
+    ids = []
+    with db:
+        db.execute("begin immediate")
+        if not online(db):
+            raise Problem("请先在 cmux 中运行桥接命令，未创建任何窗口")
+        for s in rows:
+            if s.get("bridgeGuard"):
+                for existing in db.execute("select spec from jobs where state in ('queued','opening','starting','running','stopping')"):
+                    if json.loads(existing["spec"]).get("bridgeGuard"):
+                        raise Problem("已有桥接监护实例，请勿重复启动")
+            jid = uuid.uuid4().hex[:16]
+            ids.append(jid)
+            db.execute("insert into jobs(id,batch,spec,state,created,beat) values(?,?,?,'queued',?,?)",
+                       (jid,batch,json.dumps(s),now(),now()))
+    return dict(batch=batch,ids=ids)
+
+
+def profile_in_use(home):
+    try:
+        p=subprocess.run(["lsof","-Fn","+D",str(home)],stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE,text=True,timeout=30)
+    except (OSError,subprocess.SubprocessError):
+        raise Problem("无法核对原会话是否仍被进程使用")
+    if p.returncode not in (0,1) or p.stderr.strip():
+        raise Problem("无法核对原会话是否仍被进程使用")
+    return any(line.startswith("p") for line in p.stdout.splitlines())
+
+
+def worker_active(jid):
+    try:
+        p=subprocess.run(["pgrep","-f",rf"[/]acc worker {jid}([[:space:]]|$)"],
+                         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
+    except (OSError,subprocess.SubprocessError):
+        raise Problem("无法核对原实例进程")
+    if p.returncode not in (0,1):
+        raise Problem("无法核对原实例进程")
+    return p.returncode == 0
+
+
+def process_identity(pid):
+    try:
+        def field(name):
+            p=subprocess.run(["ps","-p",str(pid),"-o",name+"="],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=5,
+                             env={"LC_ALL":"C","TZ":"UTC","PATH":"/usr/bin:/bin:/usr/sbin:/sbin"})
+            return p.stdout.strip() if p.returncode==0 else ""
+        start,comm,ppid=field("lstart"),field("comm"),field("ppid")
+        return (start,comm,int(ppid)) if start and comm and ppid.isdigit() else None
+    except (OSError,subprocess.SubprocessError):
+        raise Problem("无法核对客户端进程身份")
+
+
+def current_child(jid):
+    try:
+        p=subprocess.run(["pgrep","-f",rf"[/]acc worker {jid}([[:space:]]|$)"],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=5)
+        workers=[int(x) for x in p.stdout.split()]
+        if p.returncode not in (0,1) or len(workers)!=1: raise Problem("无法唯一确认管理进程")
+        q=subprocess.run(["pgrep","-P",str(workers[0])],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=5)
+        children=[int(x) for x in q.stdout.split()]
+        if q.returncode not in (0,1) or len(children)!=1: raise Problem("无法唯一确认客户端进程")
+        identity=process_identity(children[0])
+        if not identity or identity[2]!=workers[0]: raise Problem("客户端进程身份已变化")
+        return children[0],identity[0],identity[1]
+    except (OSError,subprocess.SubprocessError,ValueError):
+        raise Problem("无法核对客户端进程身份")
+
+
+def client_alive(slot):
+    if not slot["client_pid"] or not slot["client_start"] or not slot["client_comm"]:
+        return None
+    current=process_identity(slot["client_pid"])
+    # PID plus its locale/timezone-stable start time identifies the same OS
+    # process even when a shell launcher execs into the real client binary.
+    return bool(current and current[0]==slot["client_start"])
+
+
+def validate_resume_session(home, row, session):
+    if not isinstance(session,str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,80}",session):
+        raise Problem("会话标识无效")
+    if row["client"] == "claude":
+        if not re.fullmatch(r"[0-9a-fA-F-]{36}",session):
+            raise Problem("Claude 会话标识无效")
+        files=list((home/"projects").glob("*/"+session+".jsonl"))
+        if len(files)!=1:
+            raise Problem("找不到唯一的 Claude 会话记录")
+        with files[0].open(encoding="utf-8") as f:
+            for line in f:
+                try:
+                    record=json.loads(line)
+                    if record.get("sessionId")==session and record.get("cwd")==row["cwd"]:
+                        return
+                except (ValueError,AttributeError):
+                    continue
+        raise Problem("Claude 会话与原工作目录不符")
+    path=home/"state.db"
+    if not path.is_file():
+        raise Problem("找不到 Hermes 会话数据库")
+    with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as conn:
+        found=conn.execute("select cwd,model from sessions where id=?",(session,)).fetchone()
+    if not found or found[0]!=row["cwd"] or found[1]!=row["model"]:
+        raise Problem("Hermes 会话与原目录或模型不符")
+
+
+def recover(db, requests, *, automatic=False):
+    if not isinstance(requests,list) or not requests or len(requests)>100:
+        raise Problem("请提供要恢复的实例及会话标识")
+    prepared=[]; seen=set()
+    for req in requests:
+        jid=req.get("id","") if isinstance(req,dict) else ""
+        if not re.fullmatch(r"[a-f0-9]{16}",jid) or jid in seen:
+            raise Problem("原实例标识无效或重复")
+        seen.add(jid)
+        record=db.execute("select * from jobs where id=?",(jid,)).fetchone()
+        if not record or not (record["state"] in ("stopped","failed") or (record["state"] in ("running","starting","stopping") and now()-record["beat"]>25)):
+            raise Problem("只能恢复已停止或心跳已超时的实例")
+        if automatic and record["stop"]:
+            raise Problem("用户已请求停止，取消自动恢复")
+        if worker_active(jid):
+            raise Problem("原实例进程仍在运行，未重复恢复")
+        old=json.loads(record["spec"])
+        if old.get("probe"):
+            raise Problem("暂不支持恢复诊断实例")
+        if old.get("resumeSession") and old["resumeSession"] != req.get("session"):
+            raise Problem("指定的会话与上次恢复的会话不一致")
+        root=old.get("resumeOf") or jid
+        if not re.fullmatch(r"[a-f0-9]{16}",root):
+            raise Problem("原配置目录标识无效")
+        row=normalize([dict(old,task="",interactiveControl=True)])[0]
+        home=ROOT/"profiles"/root
+        validate_resume_session(home,row,req.get("session"))
+        if profile_in_use(home):
+            raise Problem("原会话目录仍被进程使用，未重复启动")
+        if not binary(row["client"]):
+            raise Problem("未找到客户端")
+        prepared.append((jid,record["beat"],record["state"],dict(row,resumeOf=root,resumeSession=req["session"],**({"toolScope":"file"} if req.get("fileOnly") is True else {}))))
+    roots=[row["resumeOf"] for _,_,_,row in prepared]
+    if len(set(roots))!=len(roots):
+        raise Problem("同一原配置目录不能重复恢复")
+    batch=uuid.uuid4().hex[:12]; ids=[]
+    with db:
+        db.execute("begin immediate")
+        if not online(db):
+            raise Problem("桥接未连接，未恢复任何实例")
+        for old,beat,state,row in prepared:
+            if automatic:
+                slot=db.execute("select enabled,current_id,session from recovery_watch where root=?",(row["resumeOf"],)).fetchone()
+                if not slot or not slot["enabled"] or slot["current_id"]!=old or slot["session"]!=row["resumeSession"]:
+                    raise Problem("自动恢复状态已变化")
+            for live in db.execute("select id,spec,state,beat from jobs where state in ('queued','opening','starting','running','stopping') and id!=?",(old,)):
+                other=json.loads(live["spec"])
+                if (other.get("resumeOf") or live["id"]) == row["resumeOf"]:
+                    raise Problem("原会话已有其他活动实例，未重复恢复")
+            changed=db.execute("update jobs set state='lost',note='原实例已结束，已排队恢复会话' where id=? and beat=? and state=?"+(" and stop=0" if automatic else ""),(old,beat,state)).rowcount
+            if changed!=1:
+                raise Problem("原实例状态已变化，未恢复任何实例")
+            jid=uuid.uuid4().hex[:16]; ids.append(jid)
+            db.execute("insert into jobs(id,batch,spec,state,created,beat) values(?,?,?,'queued',?,?)",(jid,batch,json.dumps(row),now(),now()))
+            if automatic:
+                db.execute("update recovery_watch set current_id=?,client_pid=0,client_start='',client_comm='',note='已排队恢复原会话' where root=?",(jid,row["resumeOf"]))
+            else:
+                db.execute("update recovery_watch set current_id=?,client_pid=0,client_start='',client_comm='',note='手动恢复了原会话' where current_id=?",(jid,old))
+    return dict(batch=batch,ids=ids)
+
+
+def watch_enable(db, ids):
+    if not isinstance(ids,list) or not ids or len(set(ids))!=len(ids):
+        raise Problem("请提供不重复的运行中实例 ID")
+    chosen=[]
+    for jid in ids:
+        if not isinstance(jid,str) or not re.fullmatch(r"[a-f0-9]{16}",jid):
+            raise Problem("实例标识无效")
+        r=db.execute("select * from jobs where id=?",(jid,)).fetchone()
+        if not r or r["state"]!="running" or now()-r["beat"]>25 or r["stop"]:
+            raise Problem("只能为心跳正常的运行实例开启自动恢复")
+        row=json.loads(r["spec"]); root=row.get("resumeOf"); session=row.get("resumeSession")
+        if not root or not re.fullmatch(r"[a-f0-9]{16}",root) or not session or row.get("probe"):
+            raise Problem("自动恢复需要已绑定历史会话的交互实例")
+        check_binding(row)
+        validate_resume_session(ROOT/"profiles"/root,row,session)
+        child=current_child(jid)
+        chosen.append((root,jid,session,r["beat"],child))
+    if len({r[0] for r in chosen})!=len(chosen):
+        raise Problem("同一会话不可重复监护")
+    with db:
+        db.execute("begin immediate")
+        for root,jid,session,beat,child in chosen:
+            r=db.execute("select state,beat,stop from jobs where id=?",(jid,)).fetchone()
+            if not r or r["state"]!="running" or r["stop"] or r["beat"]<beat:
+                raise Problem("实例状态已变化")
+            previous=db.execute("select current_id,enabled from recovery_watch where root=?",(root,)).fetchone()
+            if previous and previous["enabled"] and previous["current_id"]!=jid:
+                raise Problem("该会话已有自动恢复监护")
+            db.execute("insert or replace into recovery_watch(root,current_id,session,enabled,attempts,window_start,last_attempt,note,client_pid,client_start,client_comm) values(?,?,?,1,0,?,0,'监护中',?,?,?)",(root,jid,session,now(),*child))
+    return {"watched":len(chosen)}
+
+
+def watch_step(db):
+    t=now()
+    with db:
+        db.execute("insert or replace into watchdog values(1,?)",(t,))
+    slots=db.execute("select * from recovery_watch where enabled=1 order by rowid").fetchall()
+    for slot in slots:
+        jid=slot["current_id"]
+        job=db.execute("select * from jobs where id=?",(jid,)).fetchone()
+        if not job:
+            with db: db.execute("update recovery_watch set enabled=0,note='实例记录不存在' where root=?",(slot["root"],))
+            continue
+        if job["stop"] or job["state"] in ("done","lost"):
+            with db: db.execute("update recovery_watch set enabled=0,note=? where root=?",("用户已停止" if job["stop"] else "实例正常结束或已转移",slot["root"]))
+            continue
+        stale=job["state"] in ("starting","running","stopping") and t-job["beat"]>25
+        disconnected=job["state"]=="stopped" and job["note"]=="桥接已断开"
+        if not (job["state"]=="failed" or stale or disconnected):
+            if job["state"]=="running" and slot["note"]!="监护中":
+                with db: db.execute("update recovery_watch set note='监护中' where root=? and current_id=?",(slot["root"],jid))
+            continue
+        if stale and worker_active(jid):
+            with db: db.execute("update recovery_watch set note='心跳超时但原进程仍在，未重复启动' where root=?",(slot["root"],))
+            continue
+        alive=client_alive(slot)
+        if alive is not False:
+            with db: db.execute("update recovery_watch set note=? where root=?",("客户端仍在，未重复启动" if alive else "缺少客户端进程身份，等待人工核对",slot["root"]))
+            continue
+        if not online(db):
+            with db: db.execute("update recovery_watch set note='桥接离线，等待连接' where root=?",(slot["root"],))
+            continue
+        if t-slot["last_attempt"]<30:
+            continue
+        with db:
+            db.execute("begin immediate")
+            current=db.execute("select * from recovery_watch where root=?",(slot["root"],)).fetchone()
+            if not current or not current["enabled"] or current["current_id"]!=jid:
+                continue
+            count=current["attempts"] if t-current["window_start"]<600 else 0
+            start=current["window_start"] if count else t
+            if count>=3:
+                db.execute("update recovery_watch set enabled=0,note='十分钟内恢复次数达到上限' where root=?",(slot["root"],))
+                continue
+            db.execute("update recovery_watch set attempts=?,window_start=?,last_attempt=? where root=?",(count+1,start,t,slot["root"]))
+        row=json.loads(job["spec"])
+        req={"id":jid,"session":slot["session"]}
+        if row.get("toolScope")=="file": req["fileOnly"]=True
+        try:
+            recover(db,[req],automatic=True)
+        except (Problem,sqlite3.Error,OSError) as exc:
+            note=("恢复等待："+str(exc)) if isinstance(exc,Problem) else "恢复等待：本地存储或权限问题"
+            with db: db.execute("update recovery_watch set note=? where root=? and current_id=?",(note[:120],slot["root"],jid))
+
+
+def watch_run(db):
+    with (ROOT/"watchdog.lock").open("a") as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except OSError: raise Problem("自动恢复监护已运行")
+        while True:
+            try:
+                watch_step(db)
+            except (Problem,sqlite3.Error,OSError):
+                pass
+            time.sleep(3)
+
+
+def operate(db,action,data):
+    if action=="catalog":
+        return catalog()
+    if action=="status":
+        return snapshot(db)
+    if action in ("check","launch","save"):
+        rows = normalize(data.get("rows"))
+        if action=="check":
+            return rows
+        if action=="launch":
+            return queue(db,rows)
+        name = text_field(data.get("name"),50)
+        if not name:
+            raise Problem("请输入方案名称")
+        with db:
+            # Never implicitly replay old instructions from a layout.
+            rows = [dict(s,task="") for s in rows]
+            db.execute("insert or replace into layouts values(?,?,?)",(name,json.dumps(rows),now()))
+        return {"saved":name}
+    if action in ("load","delete"):
+        name = text_field(data.get("name"),50)
+        r=db.execute("select specs from layouts where name=?",(name,)).fetchone()
+        if not r:
+            raise Problem("找不到此方案")
+        if action=="load":
+            return json.loads(r[0])
+        with db:
+            db.execute("delete from layouts where name=?",(name,))
+        return {"deleted":name}
+    if action in ("focus","stop"):
+        jid = text_field(data.get("id"))
+        with db:
+            db.execute("begin immediate")
+            row=db.execute("select * from jobs where id=?",(jid,)).fetchone()
+            if not row:
+                raise Problem("没有对应的活动实例")
+            if row["state"] not in LIVE:
+                if action=="stop" and row["state"]=="lost":
+                    oldspec=json.loads(row["spec"]); root=oldspec.get("resumeOf") or jid
+                    slot=db.execute("select current_id,session from recovery_watch where root=? and enabled=1",(root,)).fetchone()
+                    if slot:
+                        active=db.execute("select state,spec from jobs where id=?",(slot["current_id"],)).fetchone()
+                        data=json.loads(active["spec"]) if active else {}
+                        if active and active["state"] in LIVE and data.get("resumeOf")==root and data.get("resumeSession")==slot["session"]:
+                            db.execute("update recovery_watch set enabled=0,note='用户已停止' where root=?",(root,))
+                            if active["state"] in ("queued","opening"):
+                                db.execute("update jobs set state='stopped',stop=1,beat=? where id=?",(now(),slot["current_id"]))
+                            else:
+                                db.execute("update jobs set stop=1 where id=?",(slot["current_id"],))
+                            return {"stop":slot["current_id"],"requested":jid}
+                if action=="stop" and db.execute("select 1 from recovery_watch where current_id=? and enabled=1",(jid,)).fetchone():
+                    db.execute("update recovery_watch set enabled=0,note='用户已停止' where current_id=?",(jid,))
+                    db.execute("update jobs set stop=1 where id=?",(jid,))
+                    return {action:jid}
+                raise Problem("没有对应的活动实例")
+            if action=="focus":
+                if not online(db) or not row["workspace"]:
+                    raise Problem("桥接未连接或窗口尚未就绪")
+                db.execute("update jobs set focus=1 where id=?",(jid,))
+            elif row["state"] in ("queued","opening"):
+                db.execute("update recovery_watch set enabled=0,note='用户已停止' where current_id=?",(jid,))
+                db.execute("update jobs set state='stopped', stop=1, beat=? where id=?",(now(),jid))
+            else:
+                db.execute("update recovery_watch set enabled=0,note='用户已停止' where current_id=?",(jid,))
+                db.execute("update jobs set stop=1 where id=?",(jid,))
+        return {action:jid}
+    raise Problem("不支持此操作")
+
+
+def cmux(*args):
+    path=binary("cmux")
+    if not path:
+        raise Problem("未安装 cmux 命令行工具")
+    try:
+        p=subprocess.run([path,"--json","--id-format","uuids",*args], timeout=8,
+                         stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,check=True)
+    except (OSError,subprocess.SubprocessError):
+        raise Problem("cmux 操作失败，请检查桥接终端与 Socket 控制设置")
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        return p.stdout.strip()
+
+
+def ref(v):
+    return v if isinstance(v,str) and re.fullmatch(r"[0-9a-fA-F-]{32,36}|(?:workspace|surface|window):\d+",v) else ""
+
+
+def window_id(result):
+    if isinstance(result,dict):
+        for k in ("window_id","windowId","window_ref","id","window","result"):
+            if k in result:
+                found=window_id(result[k])
+                if found:
+                    return found
+    elif isinstance(result,str):
+        return ref(result.removeprefix("OK ").strip())
+    return ""
+
+
+def open_window(db, jid, row):
+    title = f"{LABELS[row['client']]} · {row['provider']} · {row['model']} · {jid[:5]}"
+    if row["label"]:
+        title = row["label"]+" | "+title
+    # Only a fixed executable and generated ID are passed to the terminal.
+    # The worker changes to the project dir after the trusted shell startup.
+    args=["new-workspace","--name",title,"--cwd",str(Path.home()),
+          "--command",cli("worker",jid)]
+    if row["layout"]=="window":
+        win=window_id(cmux("new-window","--name",title))
+        if not win:
+            raise Problem("未获取新窗口 ID，已停止。可尝试独立工作区模式")
+        with db:
+            db.execute("update jobs set win=? where id=?",(win,jid))
+        args.extend(["--window",win])
+    args.extend(["--focus","true" if row["layout"]=="window" else "false"])
+    cmux(*args)
+
+
+def bridge_step(db):
+    t=now()
+    with db:
+        db.execute("begin immediate")
+        db.execute("insert or replace into bridge values(1,?)",(t,))
+        db.execute("""update jobs set state='failed',note='开窗超时，未重试'
+                      where state in ('opening','queued') and beat<?""",(t-120,))
+        r = db.execute("select * from jobs where focus=1 or state='queued' order by focus desc,rowid limit 1").fetchone()
+        if not r:
+            return False
+        jid=r["id"]
+        if r["focus"]:
+            db.execute("update jobs set focus=0 where id=?",(jid,))
+        else:
+            db.execute("update jobs set state='opening',beat=? where id=?",(t,jid))
+    try:
+        if r["focus"]:
+            if r["state"] not in LIVE or not ref(r["workspace"]):
+                return True
+            dest=["--workspace",r["workspace"]]
+            if ref(r["win"]):
+                cmux("focus-window","--window",r["win"])
+                dest += ["--window",r["win"]]
+            cmux("select-workspace",*dest)
+            if ref(r["surface"]):
+                cmux("focus-panel","--panel",r["surface"],*dest)
+        else:
+            open_window(db,jid,json.loads(r["spec"]))
+    except Problem as exc:
+        with db:
+            if r["focus"]:
+                db.execute("update jobs set note=? where id=?",(str(exc),jid))
+            else:
+                db.execute("update jobs set state='failed',note=? where id=? and state='opening'",(str(exc),jid))
+    return True
+
+
+def bridge(db):
+    with (ROOT/"bridge.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except OSError:
+            raise Problem("已有运行中的桥接，请勿重复启动")
+        cmux("ping")
+        print("Agent Deck · 已连接 cmux。保留此终端；按 Ctrl+C 停止接收开窗任务。",flush=True)
+        try:
+            last_ping=time.monotonic()
+            while True:
+                if time.monotonic()-last_ping>=5:
+                    cmux("ping")
+                    last_ping=time.monotonic()
+                if not bridge_step(db):
+                    time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            with db:
+                db.execute("delete from bridge")
+                db.execute("update jobs set state='stopped', note='桥接已断开' where state='queued'")
+
+
+def bridge_lock_available():
+    with (ROOT/"bridge.lock").open("a") as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except OSError: return False
+        return True
+
+
+def bridge_guard(db,jid):
+    with (ROOT/"bridge-guard.lock").open("a") as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except OSError: raise Problem("已有桥接监护，请勿重复启动")
+        next_try=0.0
+        while True:
+            r=db.execute("select stop from jobs where id=?",(jid,)).fetchone()
+            if not r or r[0]: return
+            with db: db.execute("update jobs set state='running',beat=?,note='桥接监护中' where id=?",(now(),jid))
+            if time.monotonic()>=next_try and bridge_lock_available():
+                subprocess.Popen(["/usr/bin/python3","-I",str(FILE),"bridge"],
+                                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                next_try=time.monotonic()+10
+            time.sleep(2)
+
+
+def verify_rows(db,specs,previous=None,rebind=False):
+    if rebind and not previous:
+        raise Problem("更新模型复测必须指定原联调实例")
+    rows=[dict(s,task="",probe=True,label="API 联调") for s in normalize(specs)]
+    if previous:
+        prior=db.execute("select spec,win,state from jobs where id=?",(previous,)).fetchone()
+        if not prior or prior["state"] not in ("failed","done") or not ref(prior["win"]):
+            raise Problem("请选择有独立窗口的已结束联调记录")
+        old=json.loads(prior["spec"])
+        match=("client","key","host") if rebind else ("client","key","model")
+        rows=[s for s in rows if all(s[k]==old[k] for k in match)]
+        if rebind and len(rows)==1:
+            card,_=check_binding(rows[0])
+            if rows[0]["model"]!=card["models"][0]:
+                raise Problem("原窗更新模型时只能复测该卡片当前的首选模型")
+        if not old.get("probe") or len(rows)!=1:
+            raise Problem("清单与原联调窗口不唯一匹配")
+        rows[0].update(layout="workspace",retryWindow=prior["win"],retryOf=previous,label="API 复测")
+    return rows
+
+
+def isolation_rows(db,specs,prior_ids):
+    """One ready signal per independent diagnostic client, never run tasks."""
+    specs=normalize(specs)
+    ids=prior_ids.split(",")
+    if len(specs)!=len(ids) or len(ids)<2:
+        raise Problem("请按清单顺序为每行指定一个原联调实例 ID，至少需要两行")
+    group=uuid.uuid4().hex
+    rows=[]
+    for i,(s,prior) in enumerate(zip(specs,ids),1):
+        current=verify_rows(db,[s],prior)[0]
+        marker="Q%02d%s"%(i,uuid.uuid4().hex[:6].upper())
+        current.update(label="并发校验 "+marker,echo=marker,echoGroup=group,echoCount=len(ids))
+        rows.append(current)
+    if len({r["retryWindow"].lower() for r in rows})!=len(rows):
+        raise Problem("并发校验要求每行绑定不同的 cmux 窗口")
+    return rows
+
+
+def confirm_cmux_window(window,workspace,surface):
+    if not ref(surface):
+        raise Problem("当前 cmux 终端无有效 surface ID")
+    workspaces=cmux("list-workspaces","--window",window)
+    panels=cmux("list-panels","--window",window,"--workspace",workspace)
+    if (workspace.lower() not in json.dumps(workspaces).lower() or
+            surface.lower() not in json.dumps(panels).lower()):
+        raise Problem("cmux 窗口、工作区与终端归属不符，已取消请求")
+
+
+def probe_args(row,home,args,env):
+    interpreter=Path.home()/".hermes/hermes-agent/venv/bin/python"
+    if not interpreter.is_file():
+        raise Problem("缺少联调所需的 Hermes Python 环境")
+    card,(url,field,secret)=check_binding(row)
+    if env.get(field)!=secret.strip():
+        raise Problem("卡片凭据发生变化，已停止联调")
+    if row.get("echo"):
+        env.update(DECK_PROBE_ECHO=row["echo"],DECK_PROBE_GROUP=row["echoGroup"],
+                   DECK_PROBE_COUNT=str(row["echoCount"]))
+    env.update(PWD=str(home),DECK_PROBE_URL=url,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+               DISABLE_AUTOUPDATER="1",DISABLE_TELEMETRY="1")
+    return [str(interpreter),"-I","-B",str(FILE.with_name("probe.py")),
+            row["client"],row["model"],card["mode"],field,*args]
+
+
+def probe_note(home):
+    try:
+        data=json.loads((home/"probe-result.json").read_text())
+        note="联调 · {} · HTTP {} · {} → {}".format(data["reason"],data["http"] or "—",
+                data["requested"] or "—",data["returned"] or "—")
+        return note+(" · 回码 "+(data.get("echo_received") or "—") if data.get("echo") else "")
+    except (OSError,ValueError,KeyError):
+        return "联调未生成报告"
+
+
+def worker(db,jid):
+    workspace=ref(os.getenv("CMUX_WORKSPACE_ID"))
+    if not workspace or not re.fullmatch("[a-f0-9]{16}",jid):
+        raise Problem("只能在专属 cmux 工作区内启动")
+    with db:
+        db.execute("begin immediate")
+        r=db.execute("select * from jobs where id=? and state='opening' and stop=0 and beat>=?",
+                     (jid,now()-120)).fetchone()
+        if not r:
+            raise Problem("此窗口请求已处理或过期")
+        row=json.loads(r["spec"])
+        # Only the new runner needs the initial instruction.
+        db.execute("""update jobs set state='starting',beat=?,workspace=?,surface=?,spec=? where id=?""",
+                   (now(),workspace,ref(os.getenv("CMUX_SURFACE_ID")),json.dumps(dict(row,task="")),jid))
+    state,note="failed","未正常退出"
+    proc=None
+    try:
+        if row.get("bridgeGuard") is True:
+            bridge_guard(db,jid)
+            state,note="stopped","桥接监护已停止"
+            return
+        exe=binary(row["client"])
+        if not exe:
+            raise Problem("未找到客户端")
+        resume_of=row.get("resumeOf")
+        if resume_of and not re.fullmatch(r"[a-f0-9]{16}",resume_of):
+            raise Problem("原实例标识无效")
+        home=ROOT/"profiles"/(resume_of or jid)
+        control_home=ROOT/"profiles"/jid
+        probing=row.get("probe") is True
+        if probing and row.get("retryWindow"):
+            # Only move the newly-created diagnostic workspace, never type into an old shell.
+            target=ref(row["retryWindow"])
+            if not target:
+                raise Problem("原窗口标识无效")
+            cmux("move-workspace-to-window","--workspace",workspace,"--window",target)
+            if row.get("echo"):
+                confirm_cmux_window(target,workspace,ref(os.getenv("CMUX_SURFACE_ID")))
+            with db:
+                db.execute("update jobs set win=? where id=?",(target,jid))
+        if resume_of:
+            validate_resume_session(home,row,row.get("resumeSession"))
+        args,env=client_args(row,home,exe,os.environ,resume=bool(resume_of))
+        if resume_of:
+            args += ["--resume",row["resumeSession"]]
+        print(f"Agent Deck · {jid} · {row['provider']} / {row['model']} · {row['host']}",flush=True)
+        if db.execute("select stop from jobs where id=?",(jid,)).fetchone()[0]:
+            state,note="stopped","已取消"
+            return
+        if probing:
+            args=probe_args(row,home,args,env)
+            proc=subprocess.Popen(args,env=env,cwd=home,stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            deadline=time.monotonic()+(100 if row.get("echo") else 65)
+        else:
+            proc=subprocess.Popen(args,env=env,cwd=row["cwd"])
+            identity=process_identity(proc.pid)
+            if identity:
+                with db:
+                    db.execute("update recovery_watch set client_pid=?,client_start=?,client_comm=? where current_id=? and enabled=1",(proc.pid,identity[0],identity[1],jid))
+            if row.get("interactiveControl") is True:
+                control_home.mkdir(mode=0o700,parents=True,exist_ok=True)
+                (control_home/"control").mkdir(mode=0o700,exist_ok=True)
+        # Ctrl+C is intended for the foreground interactive client.
+        signal.signal(signal.SIGINT,signal.SIG_IGN)
+        stopping=False
+        while proc.poll() is None:
+            if not probing and row.get("interactiveControl") is True:
+                target=db.execute("select win from jobs where id=?",(jid,)).fetchone()[0]
+                surface=ref(os.getenv("CMUX_SURFACE_ID"))
+                def checked_cmux(*parts):
+                    confirm_cmux_window(ref(target),workspace,surface)
+                    return cmux(*parts)
+                poll_interactive(control_home,workspace,surface,ref(target),checked_cmux)
+            if probing and time.monotonic()>deadline:
+                proc.kill()
+                proc.wait()
+                raise Problem("联调超时，已停止")
+            if not stopping and db.execute("select stop from jobs where id=?",(jid,)).fetchone()[0]:
+                proc.terminate()
+                stopping=True
+            with db:
+                db.execute("update jobs set state=?,beat=? where id=?",
+                           ("stopping" if stopping else "running",now(),jid))
+            try:
+                proc.wait(timeout=1.8)
+            except subprocess.TimeoutExpired:
+                pass
+        state="stopped" if stopping else ("done" if not proc.returncode else "failed")
+        note=probe_note(home) if probing and not stopping else "进程退出码 "+str(proc.returncode)
+    except Problem as exc:
+        note=str(exc)
+    except OSError:
+        note="无法启动，请检查项目目录与客户端路径"
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+        with db:
+            db.execute("update jobs set state=?,beat=?,note=? where id=?",(state,now(),note,jid))
+    print(note,flush=True)
+
+
+def main():
+    os.umask(0o077)
+    p=argparse.ArgumentParser(description="Agent Deck · CC Switch 多窗口管理")
+    sub=p.add_subparsers(dest="action",required=True)
+    plan=sub.add_parser("matrix",help="按供应商和客户端生成清单，不开窗")
+    plan.add_argument("--cwd",default=str(Path.cwd()))
+    plan.add_argument("--layout",choices=("window","workspace"),default="window")
+    plan.add_argument("--client",choices=CLIENTS,action="append")
+    plan.add_argument("--family",choices=FAMILIES,action="append")
+    plan.add_argument("--all-models",action="store_true")
+    for cmd in ("catalog","bridge","status","rpc","watch-run","guard-start"):
+        sub.add_parser(cmd)
+    for cmd in ("watch-enable","watch-disable"):
+        sub.add_parser(cmd).add_argument("ids",nargs="+")
+    for cmd in ("stop","focus","worker"):
+        sub.add_parser(cmd).add_argument("id")
+    for cmd in ("load","delete"):
+        sub.add_parser(cmd).add_argument("name")
+    for cmd in ("check","save","launch","verify","recover"):
+        parser=sub.add_parser(cmd)
+        if cmd=="verify":
+            parser.add_argument("--isolation",help="按行传入逗号分隔的原诊断 ID，同步进行 API 回码校验")
+            parser.add_argument("--retry",help="仅复测此实例对应的行，使用原窗口内的新工作区")
+            parser.add_argument("--rebind",action="store_true",help="允许原卡片在同一主机使用更新后的首选模型")
+        if cmd=="save":
+            parser.add_argument("name")
+        parser.add_argument("file",nargs="?",default="-",help="JSON 数组文件，默认读取标准输入")
+    a=vars(p.parse_args())
+    action=a.pop("action")
+    if action in ("catalog","matrix"):
+        print(json.dumps(catalog() if action=="catalog" else matrix(**a),ensure_ascii=False,indent=2))
+        return
+    with contextlib.closing(connect()) as db:
+        if action=="bridge":
+            return bridge(db)
+        if action=="guard-start":
+            for r in db.execute("select spec,state from jobs where state in ('queued','opening','starting','running','stopping')"):
+                if json.loads(r["spec"]).get("bridgeGuard"):
+                    raise Problem("已有桥接监护实例，请勿重复启动")
+            row=dict(client="claude",provider="桥接监护",model="guard",host="local",cwd=str(Path.home()),layout="window",label="桥接自动恢复",task="",bridgeGuard=True)
+            print(json.dumps(queue(db,[row]),ensure_ascii=False,indent=2))
+            return
+        if action=="watch-run":
+            return watch_run(db)
+        if action=="watch-enable":
+            print(json.dumps(watch_enable(db,a["ids"]),ensure_ascii=False,indent=2))
+            return
+        if action=="watch-disable":
+            with db:
+                for jid in a["ids"]:
+                    if not re.fullmatch(r"[a-f0-9]{16}",jid): raise Problem("实例标识无效")
+                    db.execute("update recovery_watch set enabled=0,note='监护已关闭' where root=? or current_id=?",(jid,jid))
+            print(json.dumps({"disabled":a["ids"]},ensure_ascii=False,indent=2))
+            return
+        if action=="worker":
+            return worker(db,a["id"])
+        if action=="rpc":
+            a=json.load(sys.stdin)
+            action=a.pop("action")
+        if "file" in a and sys.argv[1]!="rpc":
+            a["rows"]=json.load(sys.stdin) if a["file"]=="-" else json.loads(Path(a["file"]).read_text())
+        if action=="recover":
+            print(json.dumps(recover(db,a["rows"]),ensure_ascii=False,indent=2))
+            return
+        if action=="verify" and sys.argv[1]=="verify":
+            if a.get("isolation") is not None:
+                if a.get("retry") or a.get("rebind"):
+                    raise Problem("并发校验不能与单行重测同时指定")
+                rows=isolation_rows(db,a["rows"],a["isolation"])
+            else:
+                rows=verify_rows(db,a["rows"],a.get("retry"),a.get("rebind"))
+            print(json.dumps(queue(db,rows),ensure_ascii=False,indent=2))
+            return
+        print(json.dumps(operate(db,action,a),ensure_ascii=False,indent=2))
+
+
+if __name__=="__main__":
+    try:
+        main()
+    except (Problem,ValueError,KeyError,TypeError,AttributeError,sqlite3.Error,OSError) as exc:
+        message=str(exc) if isinstance(exc,Problem) else "请检查输入格式、本地存储与文件权限"
+        print(json.dumps({"error":message},ensure_ascii=False))
+        sys.exit(1)
