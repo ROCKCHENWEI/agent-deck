@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Agent Deck</title><link href="deck.css" rel="stylesheet">
+</head>
+<body>
+<header>
+ <div class="brand"><span class="logo"><i></i><i></i><i></i></span>Agent Deck</div>
+ <nav><button id="plan" class="active">窗口编排</button><button id="monitor">实例管理 <span id="n">0</span></button></nav>
+ <div class="push"></div>
+ <button id="connect" class="line"><i class="dot"></i><span id="link">检查 cmux</span> <span>›</span></button>
+ <button id="refresh" class="square" title="重新读取 CC Switch">↻</button>
+</header>
+<main id="builder">
+ <section class="left">
+  <div class="eyebrow">CC SWITCH &nbsp; / &nbsp; LOCAL</div>
+  <div class="flex"><h1>模型与窗口</h1><div class="push"></div><button id="layouts" class="line">我的方案 <span>⌄</span></button></div>
+  <p id="summary">正在读取本机配置…</p>
+  <div class="shortcuts flex"><button id="each">每家各开一个</button><button id="all">每个模型一个</button><div class="push"></div><button id="cc">打开 CC Switch ↗</button></div>
+  <div class="card">
+   <div class="bar"><strong>供应商</strong><strong><b class="cl">✳</b> Claude Code</strong><strong><b class="he">H</b> Hermes</strong></div>
+   <div id="matrix"></div>
+
+  </div>
+  <p class="hint" id="notice">点击模型加入清单。每个窗口单独读取供应商卡片，使用独立配置目录。</p>
+ </section>
+ <aside>
+  <div class="flex"><h2>启动清单 <span id="count">0</span></h2><div class="push"></div><button class="plain" id="clear">清空</button><button class="line" id="save">保存方案</button></div>
+  <div class="settings">
+    <div class="flex"><span>项目目录</span><button id="cwd" title="选择项目目录"></button></div>
+    <div class="flex"><span>打开方式</span><div class="segment"><button id="window" class="active">独立窗口</button><button id="workspace">独立工作区</button></div></div>
+  </div>
+  <div id="rows"></div>
+  <div class="bottom"><button class="primary" id="review" disabled>核对启动清单</button></div>
+ </aside>
+</main>
+<main id="instances" hidden>
+ <div class="flex"><h1>实例管理</h1><div class="push"></div><button class="line" id="return">＋ 编排窗口</button></div>
+ <p>只显示由 Agent Deck 创建的窗口。状态对应本机进程，模型显示启动时的配置。</p>
+ <div class="flex filters"><div class="segment" id="filter"><button data-kind="live" class="active">进行中</button><button data-kind="past">已结束</button><button data-kind="any">全部</button></div>
+ <input id="search" placeholder="筛选模型、任务名、批次或目录"></div>
+ <div class="card" id="jobs"></div>
+</main>
+<dialog id="dialog"><div class="flex"><h2 id="title"></h2><div class="push"></div><button id="dismiss" class="square">×</button></div><div id="body"></div><div class="flex" id="actions"></div></dialog>
+<div role="status" id="toast" hidden></div>
+<script src="deck.js"></script>
+</body></html>
